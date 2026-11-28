@@ -7,7 +7,6 @@ use cargo_metadata::{Metadata, MetadataCommand};
 #[cfg(feature = "coveralls")]
 use coveralls_api::CiService;
 use glob::Pattern;
-use humantime_serde::deserialize as humantime_serde;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::cell::{Ref, RefCell};
@@ -95,7 +94,7 @@ pub struct Config {
     #[serde(alias = "workspace")]
     pub all: bool,
     /// Duration to wait before a timeout occurs
-    #[serde(deserialize_with = "humantime_serde", rename = "timeout")]
+    #[serde(deserialize_with = "deserialize_duration", rename = "timeout")]
     pub test_timeout: Duration,
     /// Build in release mode
     pub release: bool,
@@ -203,6 +202,18 @@ pub struct Config {
 
 fn default_test_timeout() -> Duration {
     Duration::from_secs(60)
+}
+
+/// Deserializes a human readable duration such as `"5s"`, `"1m 30s"` or `"2min"`.
+fn deserialize_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let s = String::deserialize(deserializer)?;
+    let duration: jiff::SignedDuration = s.trim().parse().map_err(D::Error::custom)?;
+    Duration::try_from(duration)
+        .map_err(|_| D::Error::custom(format!("duration must not be negative: {s}")))
 }
 
 impl Default for Config {
@@ -1497,5 +1508,26 @@ mod tests {
         assert!(config.bin_names.contains("bin"));
         assert!(config.example_names.contains("example"));
         assert!(config.bench_names.contains("bench"));
+    }
+
+    #[test]
+    fn human_readable_timeouts() {
+        #[derive(Deserialize)]
+        struct T {
+            #[serde(deserialize_with = "super::deserialize_duration")]
+            timeout: Duration,
+        }
+        for (input, expected) in [
+            ("5s", 5),
+            ("2min", 120),
+            ("1m 30s", 90),
+            ("1h", 3600),
+            ("90 seconds", 90),
+        ] {
+            let t: T = toml::from_str(&format!("timeout = \"{input}\"")).unwrap();
+            assert_eq!(t.timeout, Duration::from_secs(expected), "{input}");
+        }
+        assert!(toml::from_str::<T>("timeout = \"-5s\"").is_err());
+        assert!(toml::from_str::<T>("timeout = \"soon\"").is_err());
     }
 }

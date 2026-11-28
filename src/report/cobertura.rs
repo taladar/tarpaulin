@@ -51,8 +51,6 @@ use quick_xml::{
     events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event},
 };
 
-use chrono::offset::Utc;
-
 use crate::config::Config;
 use crate::traces::{CoverageStat, Trace, TraceMap};
 
@@ -94,7 +92,7 @@ pub struct Report {
 
 impl Report {
     pub fn render(config: &Config, traces: &TraceMap) -> Result<Self, Error> {
-        let timestamp = Utc::now().timestamp();
+        let timestamp = jiff::Timestamp::now().as_second();
         let sources = render_sources(config);
         let packages = render_packages(config, traces);
         let mut line_rate = 0.0;

@@ -29,13 +29,12 @@ path = "tests/mod.rs"
 [dependencies]
 cargo_metadata = "0.23"
 cfg-if = "1.0.4"
-chrono = { version = "0.4", features = ["clock", "std"] }
 clap = { version = "4.4.0", features = ["derive"] }
 coveralls-api = { version = "0.7.1", optional = true }
 gimli = { version = "0.34.0", default-features = false, features = ["read", "std"] }
 git2 =  { version = "0.21", optional = true }
-humantime-serde = "1"
 indexmap = { version = "~1.8", features = ["serde-1"] }
+jiff = "1"
 llvm_profparser = { version = "0.15",  default-features = false }
 object = "0.40"
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
@@ -51,7 +50,6 @@ tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = [
     "env-filter",
     "fmt",
-    "chrono",
     "ansi",
     "smallvec",
     "tracing-log",
@@ -64,7 +62,7 @@ cargo-config2 = "0.1.44"
 libc = "0.2.184"
 nix = {version = "0.31.3", default-features = false, features = ["sched", "signal", "ptrace", "personality"]}
 num_cpus = "1.17.0"
-procfs = "0.18"
+procfs = { version = "0.18", default-features = false, features = ["flate2"] }
 
 [build-dependencies]
 rustc_version = "0.4"
@@ -85,3 +83,7 @@ pkg-fmt = "zip"
 [profile.release]
 codegen-units = 1
 lto = true
+
+[patch.crates-io]
+# object 0.40 instead of 0.39, for ruzstd 0.9.1 (RUSTSEC-2026-0344)
+llvm_profparser = { git = "https://github.com/taladar/llvm-profparser", branch = "fix-vulnerable-deps" }

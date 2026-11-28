@@ -11,7 +11,6 @@ use crate::statemachine::TracerAction;
 use crate::traces::Location;
 #[cfg(ptrace_supported)]
 use crate::traces::TraceMap;
-use chrono::offset::Local;
 #[cfg(ptrace_supported)]
 use nix::libc::*;
 #[cfg(ptrace_supported)]
@@ -225,7 +224,7 @@ impl EventLog {
 
 impl Drop for EventLog {
     fn drop(&mut self) {
-        let fname = format!("tarpaulin_{}.json", Local::now().format("%Y%m%d%H%M%S"));
+        let fname = format!("tarpaulin_{}.json", jiff::ZonedDateTime::now().strftime("%Y%m%d%H%M%S"));
         let path = self.output_folder.join(fname);
         info!("Serializing tarpaulin debug log to {}", path.display());
         if let Ok(output) = File::create(path) {
