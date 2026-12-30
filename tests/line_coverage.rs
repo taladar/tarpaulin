@@ -4,8 +4,99 @@ use cargo_tarpaulin::launch_tarpaulin;
 use cargo_tarpaulin::traces::CoverageStat;
 use rusty_fork::rusty_fork_test;
 use std::env;
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 use test_log::test;
+
+/// DWARF 5 line strings must resolve to the same source lines as DWARF 4.
+#[cfg(ptrace_supported)]
+#[test]
+fn dwarf_versions_trace_the_same_lines() {
+    use cargo_tarpaulin::source_analysis::SourceAnalysis;
+    use cargo_tarpaulin::test_loader::generate_tracemap;
+    use std::collections::BTreeSet;
+
+    let project = get_test_path("simple_project");
+    let mut config = Config::default();
+    config.set_manifest(project.join("Cargo.toml"));
+    let analysis = SourceAnalysis::get_analysis(&config);
+    let binary = Path::new(env!("CARGO_BIN_EXE_cargo-tarpaulin"));
+    let scratch = tempfile::tempdir_in(binary.parent().expect("Tarpaulin binary has a parent"))
+        .expect("create directory for test binaries");
+    let traced_lines = |version| {
+        let executable = scratch.path().join(format!("dwarf{version}"));
+        let status = Command::new("rustc")
+            .current_dir(&project)
+            .args(["--test", "src/lib.rs", "-Cdebuginfo=2"])
+            .arg(format!("-Cdwarf-version={version}"))
+            .arg("-o")
+            .arg(&executable)
+            .status()
+            .expect("compile test binary");
+        assert!(status.success(), "DWARF {version} build failed");
+        let map = generate_tracemap(&executable, &analysis.lines, &config)
+            .expect("read test binary's line table");
+        map.get_child_traces(&project.join("src/lib.rs"))
+            .filter(|trace| !trace.address.is_empty())
+            .map(|trace| trace.line)
+            .collect::<BTreeSet<_>>()
+    };
+    let dwarf4 = traced_lines(4);
+    assert!(!dwarf4.is_empty(), "no traced lines in src/lib.rs");
+    assert_eq!(traced_lines(5), dwarf4);
+}
+
+/// Both LLVM instrumentation modes must report the same coverage for a project without dependencies.
+#[test]
+fn simple_project_coverage_matches_with_instrument_all() {
+    let binary = Path::new(env!("CARGO_BIN_EXE_cargo-tarpaulin"));
+    let scratch = tempfile::tempdir_in(binary.parent().expect("Tarpaulin binary has a parent"))
+        .expect("create coverage test directory");
+    let project = get_test_path("simple_project");
+    let collect_coverage = |mode: &str, flag: Option<&str>| {
+        // Build each mode independently so neither can reuse the other's instrumentation.
+        let output_dir = scratch.path().join(mode);
+        let output = Command::new(binary)
+            .args([
+                "tarpaulin",
+                "--engine",
+                "llvm",
+                "--ignore-config",
+                "--offline",
+                "--count",
+                "--out",
+                "Lcov",
+            ])
+            .args(flag)
+            .arg("--target-dir")
+            .arg(output_dir.join("target"))
+            .arg("--output-dir")
+            .arg(&output_dir)
+            .current_dir(&project)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .expect("run Tarpaulin CLI");
+        assert!(
+            output.status.success(),
+            "{mode} exited with {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        lcov::Report::from_file(output_dir.join("lcov.info")).expect("read LCOV report")
+    };
+
+    let instrument_all = collect_coverage("instrument-all", Some("--instrument-all"));
+    assert!(
+        instrument_all
+            .sections
+            .values()
+            .any(|section| section.lines.values().any(|line| line.count > 0))
+    );
+    assert_eq!(collect_coverage("default", None), instrument_all);
+}
 
 rusty_fork_test! {
 

@@ -33,6 +33,332 @@ mod test_types;
 mod utils;
 mod workspaces;
 
+/// Both invocation forms should identify the bad value for a recognised option.
+#[test]
+fn cli_identifies_invalid_timeout() {
+    for subcommand in [None, Some("tarpaulin")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-tarpaulin"))
+            .env_remove("__TARPAULIN_COVERAGE_FLAGS")
+            .args(subcommand)
+            .args(["--timeout", "bad-timeout"])
+            .output()
+            .expect("run Tarpaulin with an invalid timeout");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            error.contains("--timeout") && error.contains("bad-timeout"),
+            "{error}"
+        );
+    }
+}
+
+/// A Tarpaulin run inside an instrumented test must preserve the user wrapper
+/// and instrument its own project without chaining back to the outer Tarpaulin.
+#[test]
+#[cfg(ptrace_supported)]
+fn llvm_cli_preserves_user_wrapper_in_nested_run() {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+    let binary = Path::new(env!("CARGO_BIN_EXE_cargo-tarpaulin"));
+    let scratch = tempfile::tempdir_in(binary.parent().expect("Tarpaulin binary has a parent"))
+        .expect("create nested coverage fixture");
+    let root = scratch.path().canonicalize().expect("resolve fixture path");
+    let nested_binary = root.join("nested-tarpaulin");
+    fs::hard_link(binary, &nested_binary).expect("give nested Tarpaulin a distinct path");
+    let project = root.join("project");
+    let nested = root.join("nested");
+    for (name, directory) in [("project", &project), ("nested", &nested)] {
+        fs::create_dir_all(directory.join("src")).expect("create fixture source directory");
+        fs::write(
+            directory.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n"
+            ),
+        )
+        .expect("write fixture manifest");
+    }
+    fs::write(
+        project.join("src/lib.rs"),
+        r#"
+#[test]
+fn run_nested_coverage() {
+    let binary = std::env::var_os("NESTED_TARPAULIN").expect("nested binary");
+    // Direct CLI options must not be mistaken for a compiler in wrapper mode.
+    let version = std::process::Command::new(&binary)
+        .arg("--version")
+        .output().expect("read nested Tarpaulin version");
+    assert!(version.status.success(), "{version:?}");
+    let status = std::process::Command::new(binary)
+        .args(["tarpaulin", "--engine", "llvm", "--no-run", "--offline", "--ignore-config"])
+        .current_dir("../nested")
+        .status().expect("run nested Tarpaulin");
+    assert!(status.success());
+}
+"#,
+    )
+    .expect("write outer test");
+    fs::write(nested.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n")
+        .expect("write nested source");
+    let wrapper = root.join("user-wrapper");
+    let log = root.join("wrapper.log");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$WRAPPER_LOG\"\nexec \"$@\"\n",
+    )
+    .expect("write compiler wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+        .expect("make compiler wrapper executable");
+
+    let mut child = Command::new(binary)
+        .args([
+            "tarpaulin",
+            "--engine",
+            "llvm",
+            "--offline",
+            "--ignore-config",
+            "--timeout",
+            "30",
+        ])
+        .current_dir(project)
+        .env("NESTED_TARPAULIN", nested_binary)
+        .env("TMPDIR", &root)
+        .env("RUSTC_WRAPPER", wrapper)
+        .env("WRAPPER_LOG", &log)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .process_group(0)
+        .spawn()
+        .expect("start outer Tarpaulin");
+    let group = Pid::from_raw(i32::try_from(child.id()).expect("child PID fits in pid_t"));
+    let status = child.wait().expect("wait for outer Tarpaulin");
+    if !status.success() {
+        // The outer test timeout kills the test binary. Kill its remaining
+        // descendants so a looping compiler wrapper cannot survive.
+        let _ = killpg(group, Signal::SIGKILL);
+    }
+    assert!(status.success(), "outer Tarpaulin exited with {status}");
+
+    let log = fs::read_to_string(log).expect("read compiler wrapper log");
+    assert!(
+        log.lines()
+            .any(|line| line.contains("--crate-name nested")
+                && line.contains("-Cinstrument-coverage")),
+        "the user wrapper must receive an instrumented nested compilation: {log}"
+    );
+}
+
+/// Local dependency coverage must survive moving a crate outside the workspace.
+/// User wrappers remain chained; unrelated nested builds can clear our flags.
+/// Toggling --instrument-all must rebuild registry crates with the chosen policy.
+#[test]
+#[cfg(unix)]
+fn llvm_cli_instruments_local_packages() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (workspace_members, sibling) in [(true, false), (false, true), (true, true)] {
+        let root = unique_temp_dir("tarpaulin local instrumentation");
+        fs::create_dir_all(&root).expect("create instrumentation fixture root");
+        // macOS temporary directories can be symlinked. Cargo retains that path
+        // while LLVM resolves it, so use the same physical root for both.
+        let root = root
+            .canonicalize()
+            .expect("resolve instrumentation fixture root");
+        let project = root.join("project");
+        let dependency = if sibling {
+            root.join("dependency")
+        } else {
+            project.join("member")
+        };
+        let nested = project.join("nested");
+        for directory in [&project, &dependency, &nested] {
+            fs::create_dir_all(directory.join("src")).expect("create fixture source directory");
+        }
+        let workspace = if workspace_members {
+            "[workspace]\nmembers = [\"member\"]\n"
+        } else {
+            ""
+        };
+        let dependency_path = if sibling { "../dependency" } else { "member" };
+        fs::write(project.join("Cargo.toml"), format!(
+            "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2024\"\n{workspace}[lib]\nname=\"shared_name\"\n[dependencies]\nlocal={{package=\"local-dependency\",path=\"{dependency_path}\"}}\ncfg-if=\"1\"\n"
+        )).expect("write project manifest");
+        fs::write(dependency.join("Cargo.toml"), "[package]\nname=\"local-dependency\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[lib]\nname=\"shared_name\"\n")
+            .expect("write dependency manifest");
+        fs::write(
+            dependency.join("src/lib.rs"),
+            "pub fn answer() -> u32 { 42 }\n",
+        )
+        .expect("write dependency source");
+        if workspace_members && sibling {
+            let member = project.join("member");
+            fs::create_dir_all(member.join("src")).expect("create member source directory");
+            fs::write(
+                member.join("Cargo.toml"),
+                "[package]\nname=\"member\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+            )
+            .expect("write member manifest");
+            fs::write(member.join("src/lib.rs"), "pub fn member() {}\n")
+                .expect("write member source");
+        }
+        fs::write(
+            nested.join("Cargo.toml"),
+            "[package]\nname=\"nested\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[workspace]\n",
+        )
+        .expect("write nested manifest");
+        fs::write(nested.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n")
+            .expect("write nested source");
+        fs::write(
+            project.join("src/lib.rs"),
+            r#"pub fn answer() -> u32 { local::answer() }
+#[test]
+fn check() {
+    assert_eq!(answer(), 42);
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("nested/Cargo.toml");
+    assert!(std::process::Command::new("cargo").args(["build", "--offline", "--manifest-path"])
+        .arg(manifest).env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .status().expect("run nested Cargo build").success());
+    let dependency = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("__LOCAL_PATH__/Cargo.toml");
+    assert!(std::process::Command::new("cargo").args(["build", "--offline", "--manifest-path"])
+        .arg(dependency).arg("--target-dir").arg("nested/target/cleared-flags")
+        .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .status().expect("build local dependency without coverage flags").success());
+}
+"#.replace("__LOCAL_PATH__", dependency_path),
+        )
+        .expect("write project source");
+        for (name, log) in [("outer", "OUTER_LOG"), ("inner", "INNER_LOG")] {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\nprintf '%s\\t%s\\n' \"$CARGO_MANIFEST_DIR\" \"$*\" >> \"${log}\"\nexec \"$@\"\n")).expect("write compiler recorder");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("make recorder executable");
+        }
+        let outer_log = root.join("outer.log");
+        let inner_log = root.join("inner.log");
+        for (iteration, (user_flag, instrument_all)) in [
+            ("--cfg=first_configuration", false),
+            ("--cfg=second_configuration", false),
+            ("--cfg=second_configuration", true),
+            ("--cfg=second_configuration", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(&outer_log, "").expect("clear outer log");
+            fs::write(&inner_log, "").expect("clear inner log");
+            let output = Command::new(env!("CARGO_BIN_EXE_cargo-tarpaulin"))
+                .args([
+                    "tarpaulin",
+                    "--engine",
+                    "llvm",
+                    "--skip-clean",
+                    "--offline",
+                    "--out",
+                    "Lcov",
+                ])
+                .args(instrument_all.then_some("--instrument-all"))
+                .arg("--manifest-path")
+                .arg(project.join("Cargo.toml"))
+                .arg("--output-dir")
+                .arg(&root)
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("RUSTFLAGS", user_flag)
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env("RUSTC_WRAPPER", root.join("outer"))
+                .env("RUSTC_WORKSPACE_WRAPPER", root.join("inner"))
+                .env("OUTER_LOG", &outer_log)
+                .env("INNER_LOG", &inner_log)
+                .output()
+                .expect("run Tarpaulin CLI");
+            let diagnostics = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{diagnostics}");
+            assert!(
+                diagnostics.contains("Using RUSTC_WRAPPER for local-package coverage")
+                    == !instrument_all,
+                "{diagnostics}"
+            );
+            let outer = fs::read_to_string(&outer_log).expect("read outer log");
+            let inner = fs::read_to_string(&inner_log).expect("read inner log");
+            let dependency_log = if sibling { &outer } else { &inner };
+            let invocations: Vec<_> = dependency_log
+                .lines()
+                .filter(|line| {
+                    line.starts_with(dependency.to_str().expect("UTF-8 fixture path"))
+                        && line.contains("--crate-name shared_name")
+                        && line.contains(user_flag)
+                })
+                .collect();
+            assert!(
+                iteration == 3 || !invocations.is_empty(),
+                "dependency must compile for a new configuration: {dependency_log}"
+            );
+            for invocation in invocations {
+                assert!(invocation.contains("-Cinstrument-coverage"), "{invocation}");
+                assert!(invocation.contains(user_flag), "{invocation}");
+            }
+            let registry: Vec<_> = outer
+                .lines()
+                .filter(|line| line.contains("--crate-name cfg_if"))
+                .collect();
+            assert!(
+                iteration == 3 || !registry.is_empty(),
+                "registry dependency must compile for a new configuration: {outer}"
+            );
+            assert!(
+                registry
+                    .iter()
+                    .all(|line| line.contains("instrument-coverage") == instrument_all),
+                "{outer}"
+            );
+            let app = inner.lines().find(|line| {
+                line.starts_with(project.to_str().expect("UTF-8 fixture path"))
+                    && line.contains("--crate-name shared_name")
+            });
+            // Returning to a previous flag set can reuse Cargo's cached artifacts.
+            assert!(
+                iteration == 3 || app.is_some(),
+                "user wrapper must run for app: {inner}"
+            );
+            if let Some(app) = app {
+                assert!(app.contains("-Cinstrument-coverage"), "{app}");
+            }
+            if user_flag == "--cfg=first_configuration" {
+                let cleared = inner
+                    .lines()
+                    .find(|line| {
+                        line.starts_with(dependency.to_str().expect("UTF-8 fixture path"))
+                            && line.contains("--crate-name shared_name")
+                            && !line.contains(user_flag)
+                    })
+                    .expect("local dependency must recompile after clearing flags");
+                assert!(!cleared.contains("instrument-coverage"), "{cleared}");
+
+                let nested_invocation = inner
+                    .lines()
+                    .find(|line| line.contains("--crate-name nested"))
+                    .expect("nested Cargo must preserve user wrapper");
+                assert!(
+                    !nested_invocation.contains("instrument-coverage"),
+                    "{nested_invocation}"
+                );
+            }
+            let lcov = fs::read_to_string(root.join("lcov.info")).expect("read coverage report");
+            assert!(
+                lcov.lines()
+                    .filter_map(|line| line.strip_prefix("DA:1,"))
+                    .any(|hits| hits.parse::<u64>().expect("numeric LCOV count") > 0),
+                "{diagnostics}\nLCOV:\n{lcov}"
+            );
+        }
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+}
+
 pub(crate) fn set_env_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
     unsafe {
         env::set_var(key, value);
@@ -252,6 +578,19 @@ fn llvm_sanity_test() {
     check_percentage_with_config("ifelse", 1.0f64, true, config.clone());
     check_percentage_with_config("returns", 1.0f64, true, config.clone());
     check_percentage_with_config("follow_exe", 1.0f64, true, config);
+}
+
+/// LLVM test processes must inherit environment values byte for byte on Unix.
+#[test]
+#[cfg(unix)]
+fn llvm_preserves_non_utf8_environment() {
+    use std::os::unix::ffi::OsStrExt;
+
+    set_env_var("TEST_BYTES", OsStr::from_bytes(b"\xff"));
+    let mut config = Config::default();
+    config.set_engine(TraceEngine::Llvm);
+    config.set_include_tests(true);
+    check_percentage_with_config("non_utf8_env", 1.0, true, config);
 }
 
 /// Explicitly exercises the ptrace engine on platforms where it is available, even if the
@@ -513,9 +852,16 @@ fn cargo_bin_exe_runtime_env() {
     run_config("cargo_bin_exe_runtime", config);
 }
 
+/// The only test eligible for coverage has `cfg_attr(tarpaulin, ignore)`.
+/// The other two functions are excluded by their cfg attributes in both runs.
 #[test]
 fn tarpaulin_attrs() {
-    check_percentage("tarpaulin_attrs", 0.0f64, true);
+    check_percentage("tarpaulin_attrs", 0.0, false);
+
+    let mut config = Config::default();
+    config.set_include_tests(true);
+    config.run_ignored = true;
+    check_percentage_with_config("tarpaulin_attrs", 1.0, true, config);
 }
 
 #[test]
@@ -586,6 +932,49 @@ fn rustflags_handling() {
     let (_, ret) = launch_tarpaulin(&config, &None).unwrap();
     env::set_current_dir(&restore_dir).unwrap();
     assert_eq!(ret, 0);
+}
+
+/// Cargo selects host rustflags by default and uses build flags as a fallback.
+#[test]
+fn host_rustflags_without_explicit_target() {
+    use cargo_tarpaulin::cargo::{get_cargo_config, rust_flags};
+
+    remove_env_var("RUSTFLAGS");
+    remove_env_var("CARGO_ENCODED_RUSTFLAGS");
+    remove_env_var("CARGO_BUILD_TARGET");
+    remove_env_var("CARGO_BUILD_RUSTFLAGS");
+    let host = host_target();
+    remove_env_var(target_rustflags_env_key(&host));
+    let dir = tempfile::tempdir().expect("create host rustflags project");
+    let manifest = dir.path().join("Cargo.toml");
+    fs::write(
+        &manifest,
+        "[package]\nname = 'host_flags'\nversion = '0.1.0'\n[lib]\npath = 'lib.rs'\n[workspace]\n",
+    )
+    .expect("write manifest");
+    fs::write(dir.path().join("lib.rs"), "").expect("write library");
+    fs::create_dir(dir.path().join(".cargo")).expect("create Cargo config directory");
+    let path = dir.path().join(".cargo/config.toml");
+    let host_flags = format!("[target.{host}]\nrustflags = ['--cfg=from_host']\n");
+    fs::write(&path, &host_flags).expect("write host rustflags");
+
+    let mut config = Config::default();
+    config.set_manifest(manifest);
+    let flags = |config: &Config| rust_flags(config, &get_cargo_config(config));
+    assert!(flags(&config).contains("--cfg=from_host"));
+    config.target = Some(host);
+    assert!(flags(&config).contains("--cfg=from_host"));
+    config.target = Some("wasm32-unknown-unknown".to_owned());
+    assert!(!flags(&config).contains("--cfg=from_host"));
+
+    config.target = None;
+    fs::write(&path, format!("[build]\ntarget = 'wasm32-unknown-unknown'\n{host_flags}"))
+        .expect("configure cross-compilation");
+    assert!(!flags(&config).contains("--cfg=from_host"));
+
+    fs::write(path, "[build]\nrustflags = ['-Clink-arg=example.o']\n")
+        .expect("write build rustflags");
+    assert_eq!(flags(&config).matches("-Clink-arg=example.o").count(), 1);
 }
 
 /// Cargo config can supply multiple linker arguments with the same rustc flag.
@@ -855,6 +1244,9 @@ fn warning_flags_in_config() {
 
 #[test]
 fn cargo_config_env_section() {
+    set_env_var("DEFAULT_VAR", "inherited");
+    set_env_var("FORCED_VAR", "inherited");
+    set_env_var("RUST_TEST_THREADS", "3");
     check_percentage("cargo_config_env", 1.0f64, true);
 }
 

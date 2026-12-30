@@ -1,6 +1,6 @@
 [package]
 name = "cargo-tarpaulin"
-version = "0.37.6"
+version = "0.39.0"
 authors = ["Daniel McKenna <danielmckenna93@gmail.com>"]
 description = "Cargo-Tarpaulin is a tool to determine code coverage achieved via tests"
 repository = "https://github.com/xd009642/tarpaulin"
@@ -35,8 +35,8 @@ gimli = { version = "0.34.0", default-features = false, features = ["read", "std
 git2 =  { version = "0.21", optional = true }
 indexmap = { version = "~1.8", features = ["serde-1"] }
 jiff = "1"
-llvm_profparser = { version = "0.15",  default-features = false }
-object = "0.40"
+llvm_profparser = { version = "0.17",  default-features = false }
+object = "0.41"
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
 quick-xml = "0.42"
 quote = "1.0"
@@ -54,13 +54,14 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
     "smallvec",
     "tracing-log",
 ] }
-walkdir = "2.5.0"
+walkdir = "3.1.0"
 glob = "0.3.3"
 cargo-config2 = "0.1.44"
+tempfile = "3"
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))'.dependencies]
 libc = "0.2.184"
-nix = {version = "0.31.3", default-features = false, features = ["sched", "signal", "ptrace", "personality"]}
+nix = {version = "0.32.0", default-features = false, features = ["sched", "signal", "ptrace", "personality"]}
 num_cpus = "1.17.0"
 procfs = { version = "0.18", default-features = false, features = ["flate2"] }
 
@@ -83,7 +84,3 @@ pkg-fmt = "zip"
 [profile.release]
 codegen-units = 1
 lto = true
-
-[patch.crates-io]
-# object 0.40 instead of 0.39, for ruzstd 0.9.1 (RUSTSEC-2026-0344)
-llvm_profparser = { git = "https://github.com/taladar/llvm-profparser", branch = "fix-vulnerable-deps" }
